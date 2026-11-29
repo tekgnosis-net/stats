@@ -23,6 +23,10 @@ internal class Popup: PopupWrapper {
     private var calendarState: Bool = true
     private var weekNumbersState: Bool = false
     
+    private weak var settingsContainer: NSStackView?
+    private var calendarSections: [NSView] = []
+    private var sourcesObserver: NSObjectProtocol?
+    
     public init(_ module: ModuleType) {
         super.init(module, frame: NSRect(x: 0, y: 0, width: Constants.Popup.width, height: 0))
         
@@ -31,10 +35,23 @@ internal class Popup: PopupWrapper {
         
         self.calendarState = Store.shared.bool(key: "\(self.title)_calendar", defaultValue: self.calendarState)
         self.weekNumbersState = Store.shared.bool(key: "\(self.title)_calendarWeekNumbers", defaultValue: self.weekNumbersState)
+        
+        self.sourcesObserver = NotificationCenter.default.addObserver(forName: CalendarEvents.sourcesChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.reloadCalendarSections()
+        }
+    }
+    
+    deinit {
+        if let observer = self.sourcesObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
     
     public override func loadContent() {
         self.calendarView = CalendarView(self.frame.width, showWeekNumbers: self.weekNumbersState)
+        self.calendarView?.resized = { [weak self] in
+            self?.resizeToFitContent()
+        }
         if let calendar = self.calendarView, self.calendarState {
             self.addArrangedSubview(calendar)
         }
@@ -108,8 +125,21 @@ internal class Popup: PopupWrapper {
             PreferencesRow(localizedString("Show week numbers"), component: self.switchView(
                 action: #selector(self.toggleWeekNumbersState),
                 state: self.weekNumbersState
+            )),
+            PreferencesRow(localizedString("Show events"), component: self.switchView(
+                action: #selector(self.toggleEventsState),
+                state: CalendarEvents.shared.enabled
+            )),
+            PreferencesRow(localizedString("Number of events"), component: self.selectView(
+                action: #selector(self.changeEventsLimit),
+                items: CalendarEvents.limits.map{ KeyValue_t(key: "\($0)", value: "\($0)") },
+                selected: "\(CalendarEvents.shared.limit)"
             ))
         ]))
+        
+        self.settingsContainer = view
+        self.calendarSections = []
+        self.reloadCalendarSections()
         
         view.addArrangedSubview(self.orderTableView)
         
@@ -119,6 +149,7 @@ internal class Popup: PopupWrapper {
     public override func appear() {
         if self.calendarState {
             self.calendarView?.checkCurrentDay()
+            self.calendarView?.reloadEvents()
         }
         self.cache.replay(render: self.render)
         self.subviews.compactMap { $0 as? ClockView }.forEach { $0.appear() }
@@ -148,6 +179,101 @@ internal class Popup: PopupWrapper {
         Store.shared.set(key: "\(self.title)_calendarWeekNumbers", value: self.weekNumbersState)
         self.calendarView?.setShowWeekNumbers(self.weekNumbersState)
         self.resizeToFitContent()
+    }
+    
+    @objc private func toggleEventsState(_ sender: NSControl) {
+        let events = CalendarEvents.shared
+        events.enabled = controlState(sender)
+        if events.enabled && events.canRequest {
+            events.requestAccess()
+        }
+        events.notify()
+    }
+    
+    @objc private func changeEventsLimit(_ sender: NSMenuItem) {
+        guard let value = Int(sender.title) else { return }
+        CalendarEvents.shared.limit = value
+        CalendarEvents.shared.notify(sources: false)
+    }
+    
+    @objc private func toggleCalendarSource(_ sender: NSControl) {
+        guard let id = sender.identifier?.rawValue else { return }
+        var excluded = CalendarEvents.shared.excluded
+        if controlState(sender) {
+            excluded.remove(id)
+        } else {
+            excluded.insert(id)
+        }
+        CalendarEvents.shared.excluded = excluded
+        CalendarEvents.shared.notify(sources: false)
+    }
+    
+    @objc private func requestCalendarAccess() {
+        CalendarEvents.shared.requestAccess()
+    }
+    
+    @objc private func openCalendarSettings() {
+        CalendarEvents.shared.openSettings()
+    }
+    
+    // rebuilds the list of the calendars in the settings, one section per account
+    private func reloadCalendarSections() {
+        guard let container = self.settingsContainer else { return }
+        
+        self.calendarSections.forEach { $0.removeFromSuperview() }
+        self.calendarSections = self.calendarSourcesSections()
+        for (i, section) in self.calendarSections.enumerated() {
+            container.insertArrangedSubview(section, at: min(2 + i, container.arrangedSubviews.count))
+        }
+    }
+    
+    private func calendarSourcesSections() -> [NSView] {
+        let events = CalendarEvents.shared
+        guard events.enabled else { return [] }
+        
+        guard events.authorized else {
+            let button = events.canRequest
+                ? self.buttonView(#selector(self.requestCalendarAccess), text: localizedString("Grant access"))
+                : self.buttonView(#selector(self.openCalendarSettings), text: localizedString("Open System Settings"))
+            return [PreferencesSection(title: localizedString("Calendars"), [
+                PreferencesRow(localizedString("Calendar access is not granted"), component: button)
+            ])]
+        }
+        
+        let sources = events.sources()
+        guard !sources.isEmpty else {
+            return [PreferencesSection(title: localizedString("Calendars"), [
+                PreferencesRow(localizedString("No calendars found"), component: NSView())
+            ])]
+        }
+        
+        let excluded = events.excluded
+        var accounts: [String] = []
+        sources.forEach { (source: CalendarSource_t) in
+            if !accounts.contains(source.account) {
+                accounts.append(source.account)
+            }
+        }
+        
+        return accounts.map { (account: String) -> NSView in
+            let rows: [NSView] = sources.filter{ $0.account == account }.map { (source: CalendarSource_t) -> NSView in
+                let control = self.switchView(action: #selector(self.toggleCalendarSource), state: !excluded.contains(source.id))
+                control.identifier = NSUserInterfaceItemIdentifier(source.id)
+                
+                let dot = NSView()
+                dot.wantsLayer = true
+                dot.layer?.backgroundColor = source.color.cgColor
+                dot.layer?.cornerRadius = 4
+                dot.widthAnchor.constraint(equalToConstant: 8).isActive = true
+                dot.heightAnchor.constraint(equalToConstant: 8).isActive = true
+                
+                let row = PreferencesRow(source.title, component: control)
+                row.insertArrangedSubview(dot, at: 0)
+                row.setCustomSpacing(6, after: dot)
+                return row
+            }
+            return PreferencesSection(title: account.isEmpty ? localizedString("Calendars") : account, rows)
+        }
     }
 }
 
@@ -183,12 +309,23 @@ private class CalendarView: NSStackView {
     private var grid: NSGridView = NSGridView()
     private var current: NSTextField = NSTextField()
     
+    public var resized: (() -> Void)?
+    
+    private let events = CalendarEvents.shared
+    private var selected: DateComponents
+    private var items: [CalendarItemView] = []
+    private var eventsByDay: [String: [CalendarEvent_t]] = [:]
+    private var requestedRange: String = ""
+    private var agenda: NSStackView?
+    private var eventsObserver: NSObjectProtocol?
+    
     init(_ width: CGFloat, showWeekNumbers: Bool) {
         self.showWeekNumbers = showWeekNumbers
         self.itemSize = NSSize.zero
         self.year = Calendar.current.component(.year, from: Date())
         self.month = Calendar.current.component(.month, from: Date())
         self.day = Calendar.current.component(.day, from: Date())
+        self.selected = Calendar.current.dateComponents([.year, .month, .day], from: Date())
         
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: width - 32))
         self.setAccessibilityElement(true)
@@ -206,10 +343,20 @@ private class CalendarView: NSStackView {
         self.addArrangedSubview(navigation)
         navigation.widthAnchor.constraint(equalTo: self.widthAnchor, constant: -2 * Constants.Popup.margins).isActive = true
         self.setup()
+        
+        self.eventsObserver = NotificationCenter.default.addObserver(forName: CalendarEvents.changed, object: nil, queue: .main) { [weak self] _ in
+            self?.reloadEvents()
+        }
     }
     
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+    
+    deinit {
+        if let observer = self.eventsObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
     
     public func checkCurrentDay() {
@@ -218,8 +365,50 @@ private class CalendarView: NSStackView {
         self.year = self.currentYear
         self.month = self.currentMonth
         self.day = self.currentDay
+        self.selected = Calendar.current.dateComponents([.year, .month, .day], from: Date())
         
         self.setup()
+    }
+    
+    // loads the events for the visible weeks and renders them
+    public func reloadEvents() {
+        guard self.events.enabled, self.events.authorized else {
+            self.requestedRange = ""
+            if !self.eventsByDay.isEmpty || self.agenda != nil || self.events.enabled {
+                self.eventsByDay = [:]
+                self.setup()
+            }
+            return
+        }
+        
+        let calendar = Calendar.current
+        let days = self.generateDays(for: self.month, in: self.year).flatMap { $0 }
+        guard let first = days.first.flatMap({ calendar.date(from: $0) }),
+              let last = days.last.flatMap({ calendar.date(from: $0) }),
+              let end = calendar.date(byAdding: .day, value: 1, to: last) else { return }
+        let range = "\(self.year)-\(self.month)"
+        self.requestedRange = range
+        
+        self.events.events(from: first, to: end) { [weak self] (list: [CalendarEvent_t]) in
+            guard let self, self.requestedRange == range else { return }
+            
+            var grouped: [String: [CalendarEvent_t]] = [:]
+            for day in days {
+                guard let start = calendar.date(from: day), let stop = calendar.date(byAdding: .day, value: 1, to: start) else { continue }
+                let dayEvents = list.filter { $0.start < stop && ($0.end > start || $0.start >= start) }
+                if !dayEvents.isEmpty {
+                    grouped[self.key(day)] = dayEvents.sorted {
+                        if $0.isAllDay != $1.isAllDay {
+                            return $0.isAllDay
+                        }
+                        return $0.start < $1.start
+                    }
+                }
+            }
+            
+            self.eventsByDay = grouped
+            self.setup()
+        }
     }
     
     public func setShowWeekNumbers(_ state: Bool) {
@@ -231,6 +420,7 @@ private class CalendarView: NSStackView {
     
     private func setup() {
         self.grid.removeFromSuperview()
+        self.items = []
         
         let grid = NSGridView()
         grid.rowSpacing = 0
@@ -257,6 +447,136 @@ private class CalendarView: NSStackView {
         self.current.stringValue = "\(Calendar.current.standaloneMonthSymbols[self.month-1]) \(self.year)"
         
         self.addArrangedSubview(grid)
+        self.renderAgenda()
+    }
+    
+    private func key(_ day: DateComponents) -> String {
+        "\(day.year ?? 0)-\(day.month ?? 0)-\(day.day ?? 0)"
+    }
+    
+    private func select(_ day: DateComponents) {
+        self.selected = DateComponents(year: day.year, month: day.month, day: day.day)
+        let key = self.key(self.selected)
+        self.items.forEach { $0.setSelected(self.key($0.components) == key) }
+        self.renderAgenda()
+    }
+    
+    // shows the events of the selected day under the grid
+    private func renderAgenda() {
+        self.agenda?.removeFromSuperview()
+        self.agenda = nil
+        defer { self.resized?() }
+        guard self.events.enabled else { return }
+        
+        let view = NSStackView()
+        view.orientation = .vertical
+        view.alignment = .leading
+        view.spacing = 4
+        view.edgeInsets = .init(top: Constants.Popup.margins, left: 0, bottom: 0, right: 0)
+        
+        if !self.events.authorized {
+            view.addArrangedSubview(self.agendaLabel(localizedString("Calendar access is not granted")))
+            let button = NSButton(
+                title: localizedString(self.events.canRequest ? "Grant access" : "Open System Settings"),
+                target: self,
+                action: #selector(self.resolveAccess)
+            )
+            button.controlSize = .small
+            view.addArrangedSubview(button)
+        } else {
+            let list = self.eventsByDay[self.key(self.selected)] ?? []
+            let limit = self.events.limit
+            
+            view.addArrangedSubview(self.agendaLabel(self.agendaTitle(), weight: .semibold))
+            if list.isEmpty {
+                view.addArrangedSubview(self.agendaLabel(localizedString("No events")))
+            }
+            list.prefix(limit).forEach { (event: CalendarEvent_t) in
+                let row = self.agendaRow(event)
+                view.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: view.widthAnchor).isActive = true
+            }
+            if list.count > limit {
+                view.addArrangedSubview(self.agendaLabel(localizedString("%0 more", "\(list.count - limit)")))
+            }
+        }
+        
+        self.addArrangedSubview(view)
+        view.widthAnchor.constraint(equalTo: self.widthAnchor, constant: -2 * Constants.Popup.margins).isActive = true
+        self.agenda = view
+    }
+    
+    private func agendaLabel(_ value: String, weight: NSFont.Weight = .regular) -> NSTextField {
+        let field = NSTextField(labelWithString: value)
+        field.font = .systemFont(ofSize: 11, weight: weight)
+        field.textColor = .secondaryLabelColor
+        field.lineBreakMode = .byTruncatingTail
+        field.maximumNumberOfLines = 1
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+    
+    private func agendaTitle() -> String {
+        guard let date = Calendar.current.date(from: self.selected) else { return "" }
+        let formatter = DateFormatter()
+        formatter.locale = .current
+        formatter.dateFormat = DateFormatter.dateFormat(fromTemplate: "EEEEdMMMM", options: 0, locale: .current)
+        return formatter.string(from: date)
+    }
+    
+    private func agendaTime(_ event: CalendarEvent_t) -> String {
+        let calendar = Calendar.current
+        guard let start = calendar.date(from: self.selected), let stop = calendar.date(byAdding: .day, value: 1, to: start) else { return "" }
+        if event.isAllDay || (event.start <= start && event.end >= stop) {
+            return localizedString("All day")
+        }
+        let formatter = DateIntervalFormatter()
+        formatter.locale = .current
+        formatter.dateStyle = .none
+        formatter.timeStyle = .short
+        return formatter.string(from: max(event.start, start), to: min(event.end, stop))
+    }
+    
+    private func agendaRow(_ event: CalendarEvent_t) -> NSView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        row.toolTip = event.title
+        
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.backgroundColor = event.color.cgColor
+        dot.layer?.cornerRadius = 3
+        dot.widthAnchor.constraint(equalToConstant: 6).isActive = true
+        dot.heightAnchor.constraint(equalToConstant: 6).isActive = true
+        
+        let title = NSTextField(labelWithString: event.title)
+        title.font = .systemFont(ofSize: 12)
+        title.lineBreakMode = .byTruncatingTail
+        title.maximumNumberOfLines = 1
+        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        
+        let time = NSTextField(labelWithString: self.agendaTime(event))
+        time.font = .systemFont(ofSize: 11)
+        time.textColor = .secondaryLabelColor
+        time.setContentCompressionResistancePriority(.required, for: .horizontal)
+        time.setContentHuggingPriority(.required, for: .horizontal)
+        
+        row.addArrangedSubview(dot)
+        row.addArrangedSubview(title)
+        row.addArrangedSubview(NSView())
+        row.addArrangedSubview(time)
+        
+        return row
+    }
+    
+    @objc private func resolveAccess() {
+        if self.events.canRequest {
+            self.events.requestAccess()
+        } else {
+            self.events.openSettings()
+        }
     }
     
     private func navigation() -> NSView {
@@ -336,7 +656,16 @@ private class CalendarView: NSStackView {
     
     private func rowItem(_ day: DateComponents) -> NSView {
         let isToday = day.year == self.currentYear && day.month == self.currentMonth && day.day == self.currentDay
-        return CalendarItemView(day, size: self.itemSize, isToday: isToday, isOutOfMonth: day.month != self.month)
+        let view = CalendarItemView(day, size: self.itemSize, isToday: isToday, isOutOfMonth: day.month != self.month)
+        if self.events.enabled {
+            view.setEvents((self.eventsByDay[self.key(day)] ?? []).map { $0.color })
+            view.setSelected(self.key(day) == self.key(self.selected))
+            view.selectCallback = { [weak self] in
+                self?.select(day)
+            }
+        }
+        self.items.append(view)
+        return view
     }
     
     private func weekNumberHeaderItem() -> NSView {
@@ -465,7 +794,7 @@ private class CalendarView: NSStackView {
             self.month = 12
             self.year -= 1
         }
-        self.setup()
+        self.monthChanged()
     }
     @objc private func nextMonth() {
         self.month += 1
@@ -473,19 +802,37 @@ private class CalendarView: NSStackView {
             self.month = 1
             self.year += 1
         }
+        self.monthChanged()
+    }
+    
+    private func monthChanged() {
+        guard self.events.enabled else {
+            self.setup()
+            return
+        }
+        
+        // keep the selected day inside the visible month
+        let isCurrentMonth = self.month == self.currentMonth && self.year == self.currentYear
+        self.selected = DateComponents(year: self.year, month: self.month, day: isCurrentMonth ? self.currentDay : 1)
+        self.eventsByDay = [:]
         self.setup()
+        self.reloadEvents()
     }
 }
 
 private class CalendarItemView: NSView {
-    private let components: DateComponents
+    fileprivate let components: DateComponents
+    fileprivate var selectCallback: (() -> Void)?
     private let isHoverable: Bool
+    private let isToday: Bool
+    private let dots: NSStackView = NSStackView()
     
     private let app = URL(fileURLWithPath: "/System/Applications/Calendar.app")
     
     init(_ components: DateComponents, size: NSSize, isToday: Bool, isOutOfMonth: Bool) {
         self.components = components
         self.isHoverable = !isToday
+        self.isToday = isToday
         
         super.init(frame: NSRect(x: 0, y: 0, width: size.width, height: size.height))
         
@@ -538,6 +885,43 @@ private class CalendarItemView: NSView {
             field.widthAnchor.constraint(equalToConstant: size.width),
             field.heightAnchor.constraint(equalToConstant: size.height)
         ])
+        
+        self.dots.orientation = .horizontal
+        self.dots.spacing = 2
+        self.dots.translatesAutoresizingMaskIntoConstraints = false
+        self.addSubview(self.dots)
+        NSLayoutConstraint.activate([
+            self.dots.centerXAnchor.constraint(equalTo: self.centerXAnchor),
+            self.dots.bottomAnchor.constraint(equalTo: self.bottomAnchor, constant: isToday ? -5 : -2)
+        ])
+    }
+    
+    // shows up to three dots, one per calendar color that has an event on this day
+    fileprivate func setEvents(_ colors: [NSColor]) {
+        self.dots.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        
+        var unique: [NSColor] = []
+        colors.forEach { (color: NSColor) in
+            if !unique.contains(color) {
+                unique.append(color)
+            }
+        }
+        
+        unique.prefix(3).forEach { (color: NSColor) in
+            let dot = NSView()
+            dot.wantsLayer = true
+            dot.layer?.backgroundColor = (self.isToday ? NSColor.white : color).cgColor
+            dot.layer?.cornerRadius = 1.5
+            dot.widthAnchor.constraint(equalToConstant: 3).isActive = true
+            dot.heightAnchor.constraint(equalToConstant: 3).isActive = true
+            self.dots.addArrangedSubview(dot)
+        }
+    }
+    
+    fileprivate func setSelected(_ state: Bool) {
+        guard !self.isToday else { return }
+        self.layer?.borderWidth = state ? 1 : 0
+        self.layer?.borderColor = state ? NSColor.controlAccentColor.cgColor : nil
     }
     
     required init?(coder: NSCoder) {
@@ -576,6 +960,7 @@ private class CalendarItemView: NSView {
             NSWorkspace.shared.open([], withApplicationAt: self.app, configuration: NSWorkspace.OpenConfiguration())
             return
         }
+        self.selectCallback?()
         guard let value = self.formattedDate() else { return }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()

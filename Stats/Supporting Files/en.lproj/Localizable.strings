@@ -532,6 +532,16 @@
 "Sync with NTP server" = "Sync with NTP server";
 "Previous month" = "Previous month";
 "Next month" = "Next month";
+"Show events" = "Show events";
+"Number of events" = "Number of events";
+"Calendars" = "Calendars";
+"Calendar access is not granted" = "Calendar access is not granted";
+"Grant access" = "Grant access";
+"Open System Settings" = "Open System Settings";
+"No calendars found" = "No calendars found";
+"No events" = "No events";
+"All day" = "All day";
+"%0 more" = "%0 more";
 
 // Colors
 "Based on utilization" = "Based on utilization";

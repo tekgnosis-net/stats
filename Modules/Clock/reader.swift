@@ -9,8 +9,146 @@
 //  Copyright © 2026 Serhiy Mytrovtsiy. All rights reserved.
 //  
 
-import Foundation
+import Cocoa
+import EventKit
 import Kit
+
+internal struct CalendarEvent_t {
+    let title: String
+    let start: Date
+    let end: Date
+    let isAllDay: Bool
+    let color: NSColor
+}
+
+internal struct CalendarSource_t {
+    let id: String
+    let title: String
+    let account: String
+    let color: NSColor
+}
+
+internal class CalendarEvents {
+    static let shared = CalendarEvents()
+    
+    // posted on the main queue when the events to display may have changed
+    static let changed = Notification.Name("eu.exelban.Stats.Clock.calendarEvents.changed")
+    // posted on the main queue when the list of calendars or the access state may have changed
+    static let sourcesChanged = Notification.Name("eu.exelban.Stats.Clock.calendarEvents.sourcesChanged")
+    
+    static let limits: [Int] = [3, 5, 8, 10, 15, 20]
+    
+    private let title: String = ModuleType.clock.stringValue
+    private let queue = DispatchQueue(label: "eu.exelban.Stats.Clock.calendarEvents", qos: .utility)
+    private lazy var store: EKEventStore = EKEventStore()
+    private var observer: NSObjectProtocol?
+    
+    var enabled: Bool {
+        get { Store.shared.bool(key: "\(self.title)_calendarEvents", defaultValue: false) }
+        set { Store.shared.set(key: "\(self.title)_calendarEvents", value: newValue) }
+    }
+    var limit: Int {
+        get { min(max(Store.shared.int(key: "\(self.title)_calendarEventsLimit", defaultValue: 5), 1), 20) }
+        set { Store.shared.set(key: "\(self.title)_calendarEventsLimit", value: min(max(newValue, 1), 20)) }
+    }
+    // identifiers of the calendars that must not be displayed, so new calendars are shown by default
+    var excluded: Set<String> {
+        get { Set(Store.shared.array(key: "\(self.title)_calendarEventsExcluded", defaultValue: []).compactMap { $0 as? String }) }
+        set { Store.shared.set(key: "\(self.title)_calendarEventsExcluded", value: Array(newValue)) }
+    }
+    
+    var authorized: Bool {
+        let status = EKEventStore.authorizationStatus(for: .event)
+        if #available(macOS 14.0, *) {
+            return status == .fullAccess
+        }
+        return status == .authorized
+    }
+    var canRequest: Bool {
+        EKEventStore.authorizationStatus(for: .event) == .notDetermined
+    }
+    
+    private init() {
+        self.observer = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.notify()
+        }
+    }
+    
+    deinit {
+        if let observer = self.observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+    
+    func notify(sources: Bool = true) {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: CalendarEvents.changed, object: nil)
+            if sources {
+                NotificationCenter.default.post(name: CalendarEvents.sourcesChanged, object: nil)
+            }
+        }
+    }
+    
+    func requestAccess() {
+        if #available(macOS 14.0, *) {
+            self.store.requestFullAccessToEvents { [weak self] _, _ in
+                self?.notify()
+            }
+        } else {
+            self.store.requestAccess(to: .event) { [weak self] _, _ in
+                self?.notify()
+            }
+        }
+    }
+    
+    func openSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+    
+    func sources() -> [CalendarSource_t] {
+        guard self.authorized else { return [] }
+        return self.store.calendars(for: .event).map {
+            CalendarSource_t(id: $0.calendarIdentifier, title: $0.title, account: $0.source?.title ?? "", color: $0.color ?? .systemGray)
+        }.sorted {
+            if $0.account != $1.account {
+                return $0.account.localizedCaseInsensitiveCompare($1.account) == .orderedAscending
+            }
+            return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+        }
+    }
+    
+    // fetches the events of the selected calendars in the background, the completion is called on the main queue
+    func events(from start: Date, to end: Date, completion: @escaping ([CalendarEvent_t]) -> Void) {
+        guard self.enabled, self.authorized else {
+            completion([])
+            return
+        }
+        let excluded = self.excluded
+        let store = self.store
+        self.queue.async {
+            var list: [CalendarEvent_t] = []
+            // an empty list of calendars means "all calendars" for the predicate, so it must be skipped
+            let calendars = store.calendars(for: .event).filter { !excluded.contains($0.calendarIdentifier) }
+            if !calendars.isEmpty {
+                let predicate = store.predicateForEvents(withStart: start, end: end, calendars: calendars)
+                list = store.events(matching: predicate).map {
+                    CalendarEvent_t(
+                        title: $0.title ?? "",
+                        start: $0.startDate ?? start,
+                        end: $0.endDate ?? $0.startDate ?? start,
+                        isAllDay: $0.isAllDay,
+                        color: $0.calendar?.color ?? .systemGray
+                    )
+                }
+            }
+            DispatchQueue.main.async {
+                completion(list)
+            }
+        }
+    }
+}
 
 internal class ClockReader: Reader<Date> {
     private let title: String = ModuleType.clock.stringValue

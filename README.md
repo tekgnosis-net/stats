@@ -79,6 +79,11 @@ macOS requires Location Services permission to read the Wi-Fi network name. If a
 
 **Solution:** open **System Settings → Privacy & Security → Location Services**, make sure Location Services is enabled, and toggle **Stats** ON. Then quit and reopen Stats.
 
+### Calendar events are not shown in the Clock module
+The Clock module can show the events of your calendars under the month view. It is disabled by default: open the **Clock** module settings, enable **Show events** and select the calendars to display. macOS requires the Calendars permission for this. If access for Stats is disabled, the popup shows `Calendar access is not granted`.
+
+**Solution:** open **System Settings → Privacy & Security → Calendars** and allow **Full Access** for **Stats**. Then quit and reopen Stats.
+
 ### How to reduce energy impact or CPU usage of Stats?
 Stats tries to be efficient as it's possible. But reading some data periodically is not a cheap task. Each module has its own "price". So, if you want to reduce energy impact from the Stats you need to disable some Stats modules. The most inefficient modules are Sensors and Bluetooth. Disabling these modules could reduce CPU usage and power efficiency by up to 50% in some cases.
 
